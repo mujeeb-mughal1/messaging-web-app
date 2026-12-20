@@ -1,187 +1,266 @@
 import { pool } from "../db/pool.js";
 
-const MAX_MESSAGE_LENGTH = 4000;
-const MAX_URL_LENGTH = 2048;
-
 function parsePositiveInt(value) {
   const num = Number(value);
   return Number.isInteger(num) && num > 0 ? num : null;
 }
 
-function isSafeImageUrl(value) {
-  if (value.length > MAX_URL_LENGTH) return false;
-  if (value.startsWith("/uploads/")) return true;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
+function notifyConversationCreated(req, conversation, participantIds) {
+  const io = req.app.get("io");
+  if (!io) return;
+
+  const roomName = `conversation:${conversation.id}`;
+
+  for (const memberId of participantIds) {
+    io.in(`user:${memberId}`).socketsJoin(roomName);
+    io.to(`user:${memberId}`).emit("conversation:created", {
+      conversation,
+    });
   }
 }
 
-async function checkConversationAccess(conversationId, userId) {
-  const result = await pool.query(
-    `
-    SELECT
-      c.id,
-      EXISTS (
-        SELECT 1
-        FROM conversation_participants cp
-        WHERE cp.conversation_id = c.id AND cp.user_id = $2
-      ) AS is_member
-    FROM conversations c
-    WHERE c.id = $1
-    `,
-    [conversationId, userId]
-  );
-
-  const row = result.rows[0];
-  if (!row) {
-    return { status: 404, error: "Conversation not found." };
-  }
-
-  if (!row.is_member) {
-    return {
-      status: 403,
-      error: "You are not a participant in this conversation.",
-    };
-  }
-
-  return { status: 200 };
-}
-
-export async function getMessages(req, res) {
+export async function createOrGetDirectConversation(req, res) {
   const currentUserId = parsePositiveInt(req.user?.id);
-  const conversationId = parsePositiveInt(req.params?.conversationId);
+  const recipientId = parsePositiveInt(req.body?.recipientId);
 
   if (!currentUserId) {
     return res.status(401).json({ error: "Authorization required." });
   }
 
-  if (!conversationId) {
-    return res.status(400).json({ error: "Valid conversationId is required." });
+  if (!recipientId) {
+    return res.status(400).json({ error: "Valid recipientId is required." });
   }
 
-  try {
-    const access = await checkConversationAccess(conversationId, currentUserId);
-    if (access.status !== 200) {
-      return res.status(access.status).json({ error: access.error });
-    }
-
-    const sql = `
-      SELECT
-        m.id,
-        m.conversation_id,
-        m.sender_id,
-        u.username AS sender_username,
-        u.display_name AS sender_display_name,
-        u.avatar_url AS sender_avatar_url,
-        m.content,
-        m.image_url,
-        m.created_at
-      FROM messages m
-      JOIN users u ON u.id = m.sender_id
-      WHERE m.conversation_id = $1
-      ORDER BY m.created_at ASC, m.id ASC
-    `;
-
-    const result = await pool.query(sql, [conversationId]);
-    return res.status(200).json({ messages: result.rows });
-  } catch (error) {
-    console.error("GetMessages error:", error);
-    return res.status(500).json({ error: "Internal server error." });
-  }
-}
-
-export async function sendMessage(req, res) {
-  const currentUserId = parsePositiveInt(req.user?.id);
-  const conversationId = parsePositiveInt(req.params?.conversationId);
-  const rawContent = req.body?.content;
-  const rawImageUrl = req.body?.image_url;
-
-  if (!currentUserId) {
-    return res.status(401).json({ error: "Authorization required." });
-  }
-
-  if (!conversationId) {
-    return res.status(400).json({ error: "Valid conversationId is required." });
-  }
-
-  if (typeof rawContent !== "string" || !rawContent.trim()) {
-    return res.status(400).json({ error: "Message content cannot be empty." });
-  }
-
-  const content = rawContent.trim();
-  if (content.length > MAX_MESSAGE_LENGTH) {
+  if (currentUserId === recipientId) {
     return res.status(400).json({
-      error: `Message content cannot exceed ${MAX_MESSAGE_LENGTH} characters.`,
+      error: "Cannot start a direct conversation with yourself.",
     });
   }
 
-  if (
-    rawImageUrl !== undefined &&
-    rawImageUrl !== null &&
-    typeof rawImageUrl !== "string"
-  ) {
-    return res.status(400).json({ error: "image_url must be a string." });
-  }
-
-  let imageUrl = null;
-  if (typeof rawImageUrl === "string") {
-    const trimmedUrl = rawImageUrl.trim();
-    if (trimmedUrl) {
-      if (!isSafeImageUrl(trimmedUrl)) {
-        return res
-          .status(400)
-          .json({ error: "image_url must be a valid http(s) or /uploads URL." });
-      }
-      imageUrl = trimmedUrl;
-    }
-  }
+  const client = await pool.connect();
 
   try {
-    const access = await checkConversationAccess(conversationId, currentUserId);
-    if (access.status !== 200) {
-      return res.status(access.status).json({ error: access.error });
+    const recipientCheck = await client.query(
+      `SELECT id FROM users WHERE id = $1`,
+      [recipientId]
+    );
+
+    if (!recipientCheck.rows[0]) {
+      return res.status(404).json({ error: "Recipient user not found." });
     }
 
-    const insertResult = await pool.query(
+    await client.query("BEGIN");
+
+    const existingQuery = await client.query(
       `
-      INSERT INTO messages (conversation_id, sender_id, content, image_url)
-      VALUES ($1, $2, $3, $4)
-      RETURNING id, conversation_id, sender_id, content, image_url, created_at
+      SELECT c.id, c.is_group, c.name, c.created_at
+      FROM conversations c
+      JOIN conversation_participants cp ON cp.conversation_id = c.id
+      WHERE c.is_group = FALSE
+        AND cp.user_id IN ($1, $2)
+      GROUP BY c.id
+      HAVING COUNT(DISTINCT cp.user_id) = 2
+         AND COUNT(*) = 2
+      LIMIT 1
       `,
-      [conversationId, currentUserId, content, imageUrl]
+      [currentUserId, recipientId]
     );
 
-    const senderResult = await pool.query(
-      `
-      SELECT
-        username AS sender_username,
-        display_name AS sender_display_name,
-        avatar_url AS sender_avatar_url
-      FROM users
-      WHERE id = $1
-      `,
-      [currentUserId]
-    );
-
-    const message = {
-      ...insertResult.rows[0],
-      ...senderResult.rows[0],
-    };
-
-    const io = req.app.get("io");
-    if (io) {
-      io.to(`conversation:${conversationId}`).emit("message:created", {
-        conversationId,
-        message,
+    if (existingQuery.rows[0]) {
+      await client.query("COMMIT");
+      return res.status(200).json({
+        conversation: existingQuery.rows[0],
+        created: false,
       });
     }
 
-    return res.status(201).json({ message });
+    const convResult = await client.query(
+      `
+      INSERT INTO conversations (is_group, name)
+      VALUES (FALSE, NULL)
+      RETURNING id, is_group, name, created_at
+      `
+    );
+
+    const conversation = convResult.rows[0];
+    const participantIds = [currentUserId, recipientId];
+
+    await client.query(
+      `
+      INSERT INTO conversation_participants (conversation_id, user_id)
+      VALUES ($1, $2), ($1, $3)
+      `,
+      [conversation.id, currentUserId, recipientId]
+    );
+
+    await client.query("COMMIT");
+
+    notifyConversationCreated(req, conversation, participantIds);
+
+    return res.status(201).json({
+      conversation,
+      created: true,
+    });
   } catch (error) {
-    console.error("SendMessage error:", error);
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("CreateOrGetDirectConversation error:", error);
+    return res.status(500).json({ error: "Internal server error." });
+  } finally {
+    client.release();
+  }
+}
+
+export async function createGroupConversation(req, res) {
+  const currentUserId = parsePositiveInt(req.user?.id);
+  const rawName = req.body?.name;
+  const rawParticipantIds = req.body?.participantIds;
+
+  if (!currentUserId) {
+    return res.status(401).json({ error: "Authorization required." });
+  }
+
+  if (typeof rawName !== "string" || !rawName.trim()) {
+    return res.status(400).json({ error: "Group name is required." });
+  }
+
+  if (!Array.isArray(rawParticipantIds)) {
+    return res
+      .status(400)
+      .json({ error: "participantIds must be an array." });
+  }
+
+  const parsedIds = rawParticipantIds
+    .map(parsePositiveInt)
+    .filter((id) => id !== null);
+
+  if (parsedIds.length !== rawParticipantIds.length) {
+    return res
+      .status(400)
+      .json({ error: "All participantIds must be positive integers." });
+  }
+
+  const memberIds = Array.from(new Set([currentUserId, ...parsedIds]));
+
+  if (memberIds.length < 2) {
+    return res.status(400).json({
+      error: "A group conversation requires at least one other participant.",
+    });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    const usersCheck = await client.query(
+      `SELECT id FROM users WHERE id = ANY($1::int[])`,
+      [memberIds]
+    );
+
+    if (usersCheck.rows.length !== memberIds.length) {
+      return res
+        .status(400)
+        .json({ error: "One or more participant users do not exist." });
+    }
+
+    await client.query("BEGIN");
+
+    const convResult = await client.query(
+      `
+      INSERT INTO conversations (is_group, name)
+      VALUES (TRUE, $1)
+      RETURNING id, is_group, name, created_at
+      `,
+      [rawName.trim()]
+    );
+
+    const conversation = convResult.rows[0];
+
+    await client.query(
+      `
+      INSERT INTO conversation_participants (conversation_id, user_id)
+      SELECT $1, unnest($2::int[])
+      `,
+      [conversation.id, memberIds]
+    );
+
+    await client.query("COMMIT");
+
+    notifyConversationCreated(req, conversation, memberIds);
+
+    return res.status(201).json({ conversation });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("CreateGroupConversation error:", error);
+    return res.status(500).json({ error: "Internal server error." });
+  } finally {
+    client.release();
+  }
+}
+
+export async function getMyConversations(req, res) {
+  const currentUserId = parsePositiveInt(req.user?.id);
+
+  if (!currentUserId) {
+    return res.status(401).json({ error: "Authorization required." });
+  }
+
+  try {
+    const sql = `
+      SELECT
+        c.id,
+        c.is_group,
+        c.name,
+        c.created_at,
+        last_msg.content AS last_message_content,
+        last_msg.image_url AS last_message_image_url,
+        last_msg.sender_id AS last_message_sender_id,
+        last_msg.created_at AS last_message_at,
+        COALESCE(
+          json_agg(
+            DISTINCT jsonb_build_object(
+              'id', u.id,
+              'username', u.username,
+              'display_name', u.display_name,
+              'avatar_url', u.avatar_url,
+              'last_seen_at', u.last_seen_at
+            )
+          ) FILTER (WHERE u.id IS NOT NULL),
+          '[]'::json
+        ) AS participants
+      FROM conversations c
+      JOIN conversation_participants my_cp
+        ON my_cp.conversation_id = c.id
+       AND my_cp.user_id = $1
+      JOIN conversation_participants all_cp
+        ON all_cp.conversation_id = c.id
+      JOIN users u
+        ON u.id = all_cp.user_id
+      LEFT JOIN LATERAL (
+        SELECT
+          m.content,
+          m.image_url,
+          m.sender_id,
+          m.created_at
+        FROM messages m
+        WHERE m.conversation_id = c.id
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT 1
+      ) last_msg ON TRUE
+      GROUP BY
+        c.id,
+        c.is_group,
+        c.name,
+        c.created_at,
+        last_msg.content,
+        last_msg.image_url,
+        last_msg.sender_id,
+        last_msg.created_at
+      ORDER BY COALESCE(last_msg.created_at, c.created_at) DESC, c.id DESC
+    `;
+
+    const result = await pool.query(sql, [currentUserId]);
+    return res.status(200).json({ conversations: result.rows });
+  } catch (error) {
+    console.error("GetMyConversations error:", error);
     return res.status(500).json({ error: "Internal server error." });
   }
-} 
+}
