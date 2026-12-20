@@ -1,31 +1,50 @@
 import { pool } from "../db/pool.js";
 
+const MAX_MESSAGE_LENGTH = 4000;
+const MAX_URL_LENGTH = 2048;
+
 function parsePositiveInt(value) {
   const num = Number(value);
   return Number.isInteger(num) && num > 0 ? num : null;
 }
 
-async function checkConversationAccess(conversationId, userId) {
-  const convResult = await pool.query(
-    `SELECT id FROM conversations WHERE id = $1`,
-    [conversationId]
-  );
-
-  if (!convResult.rows[0]) {
-    return { status: 404, error: "Conversation not found." };
+function isSafeImageUrl(value) {
+  if (value.length > MAX_URL_LENGTH) return false;
+  if (value.startsWith("/uploads/")) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
   }
+}
 
-  const memberResult = await pool.query(
+async function checkConversationAccess(conversationId, userId) {
+  const result = await pool.query(
     `
-    SELECT 1
-    FROM conversation_participants
-    WHERE conversation_id = $1 AND user_id = $2
+    SELECT
+      c.id,
+      EXISTS (
+        SELECT 1
+        FROM conversation_participants cp
+        WHERE cp.conversation_id = c.id AND cp.user_id = $2
+      ) AS is_member
+    FROM conversations c
+    WHERE c.id = $1
     `,
     [conversationId, userId]
   );
 
-  if (!memberResult.rows[0]) {
-    return { status: 403, error: "You are not a participant in this conversation." };
+  const row = result.rows[0];
+  if (!row) {
+    return { status: 404, error: "Conversation not found." };
+  }
+
+  if (!row.is_member) {
+    return {
+      status: 403,
+      error: "You are not a participant in this conversation.",
+    };
   }
 
   return { status: 200 };
@@ -92,12 +111,33 @@ export async function sendMessage(req, res) {
     return res.status(400).json({ error: "Message content cannot be empty." });
   }
 
-  if (rawImageUrl !== undefined && rawImageUrl !== null && typeof rawImageUrl !== "string") {
+  const content = rawContent.trim();
+  if (content.length > MAX_MESSAGE_LENGTH) {
+    return res.status(400).json({
+      error: `Message content cannot exceed ${MAX_MESSAGE_LENGTH} characters.`,
+    });
+  }
+
+  if (
+    rawImageUrl !== undefined &&
+    rawImageUrl !== null &&
+    typeof rawImageUrl !== "string"
+  ) {
     return res.status(400).json({ error: "image_url must be a string." });
   }
 
-  const content = rawContent.trim();
-  const imageUrl = typeof rawImageUrl === "string" ? rawImageUrl.trim() || null : null;
+  let imageUrl = null;
+  if (typeof rawImageUrl === "string") {
+    const trimmedUrl = rawImageUrl.trim();
+    if (trimmedUrl) {
+      if (!isSafeImageUrl(trimmedUrl)) {
+        return res
+          .status(400)
+          .json({ error: "image_url must be a valid http(s) or /uploads URL." });
+      }
+      imageUrl = trimmedUrl;
+    }
+  }
 
   try {
     const access = await checkConversationAccess(conversationId, currentUserId);
@@ -116,7 +156,10 @@ export async function sendMessage(req, res) {
 
     const senderResult = await pool.query(
       `
-      SELECT username AS sender_username, display_name AS sender_display_name, avatar_url AS sender_avatar_url
+      SELECT
+        username AS sender_username,
+        display_name AS sender_display_name,
+        avatar_url AS sender_avatar_url
       FROM users
       WHERE id = $1
       `,
@@ -127,6 +170,14 @@ export async function sendMessage(req, res) {
       ...insertResult.rows[0],
       ...senderResult.rows[0],
     };
+
+    const io = req.app.get("io");
+    if (io) {
+      io.to(`conversation:${conversationId}`).emit("message:created", {
+        conversationId,
+        message,
+      });
+    }
 
     return res.status(201).json({ message });
   } catch (error) {
